@@ -1,0 +1,12 @@
+{
+    "OCR Allowed Types": [
+        {
+            "fieldname": "custom_override_role",
+            "fieldtype": "Link",
+            "options": "Role",
+            "insert_after": "allow_auto_submit",
+            "label": "Override Role",
+            "description": "Users with this role can submit the Quality Inspection from QIMA even when the OCR status is Failure"
+        }
+    ]
+}
