@@ -8,6 +8,7 @@ from frappe import _
 from frappe.query_builder import DocType
 from frappe.query_builder.functions import Coalesce
 from frappe.utils import cint, flt, get_datetime, getdate, now, now_datetime, nowdate
+from frappe.utils.safe_exec import get_safe_globals
 
 
 @frappe.whitelist()
@@ -380,13 +381,14 @@ def download_and_attach_inspection_report(token, from_date, data):
 	frappe.msgprint(f"{len(filtered_data)} Inspection report download has been queued.")
 
 
+# QIMA report decision -> Quality Inspection status
+QIMA_DECISION_STATUS = {"ACCEPTED": "Accepted", "APPROVED": "Accepted", "REJECTED": "Rejected"}
+
 
 def download_and_attach_report_to_qc(row, headers):
 	"""Attach the downloaded inspection report to the corresponding Quality Inspection document in ERPNext."""
 	from lifelong_automation.lifelong_automation.customizations.quality_inspection.doc_events.utility_functions import auto_create_ocr_reader
-	def attach_report_to_qc(
-		qc_id, inspection_id, file_content, product_qty, inspection_result, report_decision, report_status
-	):
+	def attach_report_to_qc(qc_id, inspection_id, file_content, product_qty, produced_qty, report_decision):
 		import base64
 
 		file_name = f"QIMA_Inspection_Report_{inspection_id}.pdf"
@@ -408,30 +410,42 @@ def download_and_attach_report_to_qc(row, headers):
 		)
 		file_doc.insert(ignore_permissions=True)
 
-		# update quality inspection and submit it in a single write -- submit()
-		# is "docstatus = 1, then save()", so it validates and writes the pending
-		# field changes itself; it takes no arguments, hence the flag below
+		# update quality inspection; saving with attach_qi_doc set creates the OCR Reader
 		qc_doc = frappe.get_doc("Quality Inspection", qc_id)
 		qc_doc.flags.ignore_permissions = True
-		# qc_doc.remaining_qty = product_qty
-		# qc_doc.rejected_qty = qc_doc.custom_offered_qty - product_qty
+		qc_doc.production_qty = product_qty  # Ordered qty from the report
+		qc_doc.custom_offered_qty = produced_qty  # Produced qty from the report
 		# qc_doc.custom_inspection_report_status = report_decision
 		mode_of_assembly = frappe.db.get_value("Owner", {"parent": qc_doc.item_code}, "mode_of_assembly")
 		qc_doc.custom_mode_of_assembly = mode_of_assembly
 		qc_doc.attach_qi_doc = file_doc.file_url
-		if report_status == "COMPLETED" and report_decision in ["ACCEPTED", "APPROVED"]:
-			qc_doc.status = "Accepted"
-		else:
-			qc_doc.status = "Rejected"
+
+		# Status as per the QIMA report decision; any other value keeps the current status
+		if report_decision in QIMA_DECISION_STATUS:
+			qc_doc.status = QIMA_DECISION_STATUS[report_decision]
+
+		# Offered qty goes fully to Accepted or Rejected qty as per Status
+		if qc_doc.status == "Accepted":
+			qc_doc.remaining_qty = produced_qty
+			qc_doc.rejected_qty = 0
+		elif qc_doc.status == "Rejected":
+			qc_doc.remaining_qty = 0
+			qc_doc.rejected_qty = produced_qty
+
 		qc_doc.save()
 		auto_create_ocr_reader(qc_doc)
+
+		# OCR may save (and auto submit) the QI again, so load the latest copy
+		qc_doc.reload()
+		if qc_doc.docstatus == 0 and can_submit_as_per_ocr(qc_doc):
+			qc_doc.submit()
+
 	# for row in filtered_data:
 	inspection_id = row.get("id")
-	inspection_result = row.get("inspectionResult")
 	report_decision = row.get("reportDecision")
 	product_qty = flt(row.get("productQuantity"))
+	produced_qty = flt(row.get("producedQuantity"))
 	po_ref = row.get("purchaseOrderReference")
-	report_status = row.get("status")
 	download_url = row.get("links")[0].get("href")
 
 	qc_id = frappe.db.get_value(
@@ -445,11 +459,83 @@ def download_and_attach_report_to_qc(row, headers):
 		if response.status_code == 200:
 			file_content = response.content
 			# attach the downloaded inspection report to relevant quality inspection and also update the QC
-			attach_report_to_qc(
-				qc_id, inspection_id, file_content, product_qty, inspection_result, report_decision, report_status
-			)
+			attach_report_to_qc(qc_id, inspection_id, file_content, product_qty, produced_qty, report_decision)
 			create_qima_logs("Download Inspection Report", response)
 		else:
 			frappe.throw(
 				f"Failed to download inspection report from QIMAOne API: {response.status_code} - {response.text}"
 			)
+
+
+def can_submit_as_per_ocr(qc_doc):
+	"""
+	Decide whether the QIMA job may submit the Quality Inspection, as per Lifelong OCR Setting.
+
+	- OCR disabled, or no OCR Allowed Types row (Extraction) matches the QI: submit as before.
+	- OCR Reader map_status is Success: submit only when Allow Auto Submit is ticked on the row.
+	- Otherwise: submit only when the user has the row's Override Role; else keep it in draft
+	  and add a comment with the reason.
+	"""
+	allowed_type = get_ocr_allowed_type(qc_doc)
+	if not allowed_type:
+		return True
+
+	reader = frappe.db.get_value(
+		"LIfelong OCR Reader",
+		{"reference_doctype": qc_doc.doctype, "reference_docname": qc_doc.name, "ocr_type": "Extraction"},
+		["name", "map_status"],
+		order_by="modified desc",
+		as_dict=True,
+	)
+
+	if reader and reader.map_status == "Success":
+		return bool(allowed_type.allow_auto_submit)
+
+	override_role = allowed_type.get("custom_override_role")
+	if override_role and override_role in frappe.get_roles():
+		return True
+
+	reason = (
+		_("OCR Reader {0} status is {1}").format(
+			frappe.get_desk_link("LIfelong OCR Reader", reader.name), frappe.bold(reader.map_status or _("Failure"))
+		)
+		if reader
+		else _("OCR Reader not found")
+	)
+	qc_doc.add_comment("Comment", text=_("Not submitted from QIMA: {0}.").format(reason))
+	return False
+
+
+def get_ocr_allowed_type(qc_doc):
+	"""
+	Return the Lifelong OCR Setting row (Extraction) that applies to this Quality Inspection.
+
+	None when OCR is disabled, or when no row matches the doctype and its condition.
+	The condition is a single boolean expression, evaluated against the QI.
+	"""
+	settings = frappe.get_cached_doc("Lifelong OCR Setting")
+	if not settings.ocr_enabled:
+		return None
+
+	for row in settings.ocr_allowed_types:
+		if row.document_type != qc_doc.doctype or row.ocr_type != "Extraction":
+			continue
+		if row.condition and not is_ocr_condition_matched(row.condition, qc_doc):
+			continue
+		return row
+
+	return None
+
+
+def is_ocr_condition_matched(condition, qc_doc):
+	"""Evaluate an OCR Allowed Types condition; a condition that can't be evaluated counts as not matched."""
+	try:
+		return bool(
+			frappe.safe_eval(condition, eval_globals=get_safe_globals(), eval_locals={"doc": qc_doc})
+		)
+	except Exception:
+		frappe.log_error(
+			title="OCR Allowed Types condition error",
+			message=f"Quality Inspection {qc_doc.name}\nCondition: {condition}\n{frappe.get_traceback()}",
+		)
+		return False
