@@ -192,14 +192,13 @@ def create_po_on_qima(token, url, file):
 def create_qima_logs(title, message):
 	"""Create logs for QIMAOne API interactions."""
 	log = frappe.new_doc("QIMA Logs")
-	log.response_message = message.text if title != "Download Inspection Report" else ""
+	success = message.status_code in (200, 202)
+	# a downloaded report's text is the PDF itself; a failed download keeps its error text
+	log.response_message = "" if title == "Download Inspection Report" and success else message.text
 	log.status_code = message.status_code
 	log.title = title
 	log.created_on = now()
-	if message.status_code == 200 or message.status_code == 202:
-		log.status = "Success"
-	else:
-		log.status = "Failed"
+	log.status = "Success" if success else "Failed"
 
 	location = message.headers.get("location")
 	if location:
@@ -363,7 +362,7 @@ def download_and_attach_inspection_report(token, from_date, data):
 		if (
 			inspection_date
 			and inspection_date >= getdate(from_date).strftime("%Y-%m-%d")
-			and item.get("reportDecision") in ["ACCEPTED", "APPROVED"]
+			and item.get("reportDecision") in ["ACCEPTED", "APPROVED", "REJECTED"]
 		):
 			filtered_data[item.get("id")] = item
 
@@ -440,31 +439,94 @@ def download_and_attach_report_to_qc(row, headers):
 		if qc_doc.docstatus == 0 and can_submit_as_per_ocr(qc_doc):
 			qc_doc.submit()
 
-	# for row in filtered_data:
 	inspection_id = row.get("id")
 	report_decision = row.get("reportDecision")
-	product_qty = flt(row.get("productQuantity"))
-	produced_qty = flt(row.get("producedQuantity"))
-	po_ref = row.get("purchaseOrderReference")
 	download_url = row.get("links")[0].get("href")
 
-	qc_id = frappe.db.get_value(
-		"Quality Inspection",
-		{"name": po_ref, "docstatus": 0, "custom_domestic_supplier": 1},
-		"name",
+	# one QIMA report can cover several Quality Inspections (each QI goes to QIMA as a PO):
+	# every draft domestic QI on the report is updated, each with its own product quantities
+	quantities = get_report_quantities_by_reference(row)
+	qc_ids = (
+		frappe.get_all(
+			"Quality Inspection",
+			filters={"name": ["in", list(quantities)], "docstatus": 0, "custom_domestic_supplier": 1},
+			pluck="name",
+		)
+		if quantities
+		else []
 	)
 
-	if qc_id:
-		response = requests.request("GET", download_url, headers=headers)
-		if response.status_code == 200:
-			file_content = response.content
-			# attach the downloaded inspection report to relevant quality inspection and also update the QC
-			attach_report_to_qc(qc_id, inspection_id, file_content, product_qty, produced_qty, report_decision)
-			create_qima_logs("Download Inspection Report", response)
-		else:
-			frappe.throw(
-				f"Failed to download inspection report from QIMAOne API: {response.status_code} - {response.text}"
+	if not qc_ids:
+		return
+
+	response = requests.request("GET", download_url, headers=headers)
+	if response.status_code != 200:
+		create_qima_logs(
+			"Download Inspection Report",
+			frappe._dict(
+				{
+					"status_code": response.status_code,
+					"text": f"Inspection {inspection_id} ({', '.join(qc_ids)}): {response.text}",
+					"headers": {},
+				}
+			),
+		)
+		return
+
+	file_content = response.content
+	for qc_id in qc_ids:
+		# one QI failing (e.g. its validation) must not stop the others on the same report
+		try:
+			attach_report_to_qc(
+				qc_id,
+				inspection_id,
+				file_content,
+				quantities[qc_id]["product_qty"],
+				quantities[qc_id]["produced_qty"],
+				report_decision,
 			)
+			frappe.db.commit()
+		except Exception:
+			frappe.db.rollback()
+			create_qima_logs(
+				"Download Inspection Report",
+				frappe._dict(
+					{
+						"status_code": 417,
+						"text": f"Inspection {inspection_id}: Quality Inspection {qc_id} not updated\n\n"
+						+ frappe.get_traceback(),
+						"headers": {},
+					}
+				),
+			)
+
+	create_qima_logs("Download Inspection Report", response)
+
+
+def get_report_quantities_by_reference(row):
+	"""
+	Quality Inspection name -> {product_qty, produced_qty} for a QIMA inspection report.
+
+	The top-level purchaseOrderReference and quantities are only the first PO's; a report
+	covering several POs lists each one, with its own quantities, in products[]. Rows of the
+	same reference are added up.
+	"""
+	quantities = {}
+	for product in row.get("products") or []:
+		ref = product.get("purchaseOrderReference")
+		if not ref:
+			continue
+		qty = quantities.setdefault(ref, {"product_qty": 0, "produced_qty": 0})
+		qty["product_qty"] += flt(product.get("productQuantity"))
+		qty["produced_qty"] += flt(product.get("producedQuantity"))
+
+	ref = row.get("purchaseOrderReference")
+	if ref and ref not in quantities:
+		quantities[ref] = {
+			"product_qty": flt(row.get("productQuantity")),
+			"produced_qty": flt(row.get("producedQuantity")),
+		}
+	return quantities
 
 
 def can_submit_as_per_ocr(qc_doc):
