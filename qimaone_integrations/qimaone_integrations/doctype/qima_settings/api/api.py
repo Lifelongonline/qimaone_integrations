@@ -387,7 +387,9 @@ QIMA_DECISION_STATUS = {"ACCEPTED": "Accepted", "APPROVED": "Accepted", "REJECTE
 def download_and_attach_report_to_qc(row, headers):
 	"""Attach the downloaded inspection report to the corresponding Quality Inspection document in ERPNext."""
 	from lifelong_automation.lifelong_automation.customizations.quality_inspection.doc_events.utility_functions import auto_create_ocr_reader
-	def attach_report_to_qc(qc_id, inspection_id, file_content, product_qty, produced_qty, report_decision):
+	def attach_report_to_qc(
+		qc_id, inspection_id, file_content, product_qty, produced_qty, report_decision, inspection_date
+	):
 		import base64
 
 		file_name = f"QIMA_Inspection_Report_{inspection_id}.pdf"
@@ -415,13 +417,23 @@ def download_and_attach_report_to_qc(row, headers):
 		qc_doc.production_qty = product_qty  # Ordered qty from the report
 		qc_doc.custom_offered_qty = produced_qty  # Produced qty from the report
 		# qc_doc.custom_inspection_report_status = report_decision
-		mode_of_assembly = frappe.db.get_value("Owner", {"parent": qc_doc.item_code}, "mode_of_assembly")
-		qc_doc.custom_mode_of_assembly = mode_of_assembly
+		# QC Start Date (report_date) is the inspection date from the report
+		if inspection_date:
+			qc_doc.report_date = getdate(inspection_date)
 		qc_doc.attach_qi_doc = file_doc.file_url
 
 		# Status as per the QIMA report decision; any other value keeps the current status
 		if report_decision in QIMA_DECISION_STATUS:
 			qc_doc.status = QIMA_DECISION_STATUS[report_decision]
+
+		# Accepted or Rejected QI is Fully Assembled; any other status takes the item's Mode of Assembly
+		if qc_doc.status in ("Accepted", "Rejected"):
+			qc_doc.custom_mode_of_assembly = "Fully Assembled"
+		else:
+			item_mode_of_assembly = frappe.db.get_value(
+				"Owner", {"parent": qc_doc.item_code}, "mode_of_assembly"
+			)
+			qc_doc.custom_mode_of_assembly = item_mode_of_assembly
 
 		# Offered qty goes fully to Accepted or Rejected qty as per Status
 		if qc_doc.status == "Accepted":
@@ -441,6 +453,7 @@ def download_and_attach_report_to_qc(row, headers):
 
 	inspection_id = row.get("id")
 	report_decision = row.get("reportDecision")
+	inspection_date = row.get("inspectionDate")
 	download_url = row.get("links")[0].get("href")
 
 	# one QIMA report can cover several Quality Inspections (each QI goes to QIMA as a PO):
@@ -484,6 +497,7 @@ def download_and_attach_report_to_qc(row, headers):
 				quantities[qc_id]["product_qty"],
 				quantities[qc_id]["produced_qty"],
 				report_decision,
+				inspection_date,
 			)
 			frappe.db.commit()
 		except Exception:
